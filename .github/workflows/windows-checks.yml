@@ -1,0 +1,188 @@
+# Workflow of the public runner repo zain4366/tessaflow-runner (copy kept here; the runner repo holds only this
+# file and a README). It runs the laptop checks of any branch of the private repo CFD-SU2-Solver on GitHub's
+# Windows and Linux machines, which are free for a public repo (PLAN 1.10, C63).
+# What is public: only the summary tables of the checks. The full logs and results go to the private branch
+# runner-logs of CFD-SU2-Solver (runs/<run id>); no code, no installer and no artifact is published here.
+# Secret TESSAFLOW_SOURCE_TOKEN: fine-grained token on CFD-SU2-Solver only, Contents read and write, Actions read.
+name: windows-checks
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch of CFD-SU2-Solver to check"
+        type: string
+        default: main
+      checks:
+        description: "Run the laptop checks after the installer"
+        type: boolean
+        default: true
+      regression:
+        description: "Also rerun every earlier task's checks"
+        type: boolean
+        default: true
+      only:
+        description: "Instead of the full checks, run only this verify script after the build (for example verify_T1.ps1)"
+        type: string
+        default: ""
+permissions:
+  contents: read
+run-name: "checks of ${{ inputs.ref }}${{ inputs.regression && '' || ' (no regression)' }}${{ inputs.only != '' && format(' (only {0})', inputs.only) || '' }}"
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 240
+    defaults:
+      run:
+        working-directory: src
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: zain4366/CFD-SU2-Solver
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.TESSAFLOW_SOURCE_TOKEN }}
+          path: src
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            src/core
+            src/app/src-tauri
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: src/app/package-lock.json
+      - name: Build and laptop checks (newest tools/run_Tn.ps1; output kept private)
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ secrets.TESSAFLOW_SOURCE_TOKEN }}
+          CHECKS: ${{ inputs.checks }}
+          REGRESSION: ${{ inputs.regression }}
+          ONLY: ${{ inputs.only }}
+        run: |
+          $full = Join-Path $env:RUNNER_TEMP 'full.log'
+          $started = Get-Date
+          & {
+            python -m venv "$env:RUNNER_TEMP\venv"
+            $env:TESSAFLOW_PY = "$env:RUNNER_TEMP\venv\Scripts\python.exe"
+            & $env:TESSAFLOW_PY -m pip install -q pyinstaller maturin pytest
+            $run = Get-ChildItem tools -Filter 'run_T*.ps1' | Sort-Object { [int]($_.BaseName -replace '\D', '') } | Select-Object -Last 1
+            $script:task = $run.BaseName -replace 'run_', ''
+            $a = @()
+            if ($env:CHECKS -ne 'true' -or $env:ONLY) { $a += '-SkipVerify' }
+            if ($env:REGRESSION -ne 'true') { $a += '-SkipReg' }
+            "Running $($run.Name) $($a -join ' ')"
+            & powershell -NoProfile -ExecutionPolicy Bypass -File $run.FullName @a
+            $script:code = $LASTEXITCODE
+            if ($script:code -eq 0 -and $env:ONLY) {
+              "Running $($env:ONLY) only"
+              $env:TESSAFLOW_RESULTS = Join-Path $PWD "results\$($script:task)\only"
+              & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path tools $env:ONLY)
+              $script:code = $LASTEXITCODE
+            }
+          } *>&1 | ForEach-Object { "$_" } | Out-File -Encoding utf8 $full
+          "TASK=$task" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          "STARTED=$($started.ToString('o'))" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          # public: stage names and timings, and the summary tables this run wrote
+          Get-Content $full | Where-Object { $_ -match '^(== .* ==|\S+ done in [\d.]+ s|STAGE \S+ FAILED|Running |FAILED: |T\d+ ALL PASS|T\d+-A (PASS|FAIL))' } | ForEach-Object { Write-Host $_ }
+          if (Test-Path "results\$task") {
+            Get-ChildItem "results\$task" -Recurse -Filter summary.md | Where-Object { $_.LastWriteTime -gt $started } | Sort-Object FullName | ForEach-Object {
+              $rel = $_.FullName.Substring($PWD.Path.Length + 1)
+              "## $rel`n" | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+              Get-Content -Raw $_.FullName | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+              Write-Host "----- $rel -----"
+              Get-Content $_.FullName | ForEach-Object { Write-Host $_ }
+            }
+          }
+          Write-Host "Full log and results: private branch runner-logs of CFD-SU2-Solver, folder runs/$env:GITHUB_RUN_ID"
+          exit $code
+      - name: Full log and results to the private repo (branch runner-logs)
+        if: always()
+        shell: pwsh
+        env:
+          TOKEN: ${{ secrets.TESSAFLOW_SOURCE_TOKEN }}
+          REF: ${{ inputs.ref }}
+        run: |
+          $dest = Join-Path $env:RUNNER_TEMP 'logs'
+          $url = "https://x-access-token:$($env:TOKEN)@github.com/zain4366/CFD-SU2-Solver.git"
+          git clone -q --depth 1 --branch runner-logs $url $dest 2>$null
+          if ($LASTEXITCODE -ne 0) {
+            New-Item -ItemType Directory -Force -Path $dest | Out-Null
+            git -C $dest init -q -b runner-logs
+            git -C $dest remote add origin $url
+          }
+          $out = Join-Path $dest "runs\$($env:GITHUB_RUN_ID)"
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          $full = Join-Path $env:RUNNER_TEMP 'full.log'
+          if (Test-Path $full) { Copy-Item $full $out }
+          if ($env:TASK -and (Test-Path "results\$($env:TASK)")) {
+            robocopy "results\$($env:TASK)" (Join-Path $out "results") /E /NFL /NDL /NJH /NJS /XF *.exe *.msi | Out-Null
+          }
+          "ref $($env:REF), commit $(git rev-parse --short=12 HEAD), run https://github.com/$($env:GITHUB_REPOSITORY)/actions/runs/$($env:GITHUB_RUN_ID)" | Out-File -Encoding utf8 (Join-Path $out 'README.txt')
+          git -C $dest add -A
+          git -C $dest -c user.name="tessaflow-runner" -c user.email="runner@users.noreply.github.com" commit -q -m "runner logs $($env:GITHUB_RUN_ID) ($($env:REF))"
+          for ($k = 0; $k -lt 4; $k++) {
+            git -C $dest push -q origin runner-logs 2>$null
+            if ($LASTEXITCODE -eq 0) { break }
+            git -C $dest pull -q --rebase origin runner-logs 2>$null
+            Start-Sleep -Seconds (5 * ($k + 1))
+          }
+          exit 0
+  linux:
+    # the ci.yml steps of the private repo, because GitHub does not start jobs there while the account's
+    # spending limit is reached; output kept private as above, only pass or fail lines shown
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: src
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: zain4366/CFD-SU2-Solver
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.TESSAFLOW_SOURCE_TOKEN }}
+          path: src
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: ci.yml steps (output kept private)
+        run: |
+          set -o pipefail
+          log="$RUNNER_TEMP/ci.log"
+          step() { name="$1"; shift; if ( "$@" ) >>"$log" 2>&1; then echo "PASS  $name"; else echo "FAIL  $name"; fail=1; fi; }
+          fail=0
+          step "system libraries" sudo bash -c 'apt-get update -q && apt-get install -y -q libglu1-mesa libxcursor1 libxinerama1 libxft2'
+          step "python and core" bash -c 'python -m venv .venv && . .venv/bin/activate && pip install -e . pytest maturin && maturin develop --release -m core/tessa_py/Cargo.toml'
+          for t in 1 2 3 4 5 6 7 8 9; do
+            grep -q "tessaflow verify --task $t" .github/workflows/ci.yml || [ $t = 1 ] || continue
+            case $t in 1) args="--fast";; 2) args="--task 2 --only T2-CORE";; *) args="--task $t --fast";; esac
+            step "verify $args" bash -c ". .venv/bin/activate && tessaflow verify $args"
+          done
+          step "pytest" bash -c '. .venv/bin/activate && pytest -q'
+          step "cargo test" cargo test -q --manifest-path core/Cargo.toml -p tessa_core -p tessa_gpu
+          step "UI type check, unit tests, build" bash -c 'cd app && npm ci --no-audit --no-fund && npm test && npm run build'
+          cp "$log" "$RUNNER_TEMP/ci-full.log"
+          echo "Full log: private branch runner-logs of CFD-SU2-Solver, folder runs/$GITHUB_RUN_ID"
+          exit $fail
+      - name: Full log to the private repo (branch runner-logs)
+        if: always()
+        env:
+          TOKEN: ${{ secrets.TESSAFLOW_SOURCE_TOKEN }}
+        run: |
+          dest="$RUNNER_TEMP/logs"; url="https://x-access-token:$TOKEN@github.com/zain4366/CFD-SU2-Solver.git"
+          git clone -q --depth 1 --branch runner-logs "$url" "$dest" 2>/dev/null || { mkdir -p "$dest"; git -C "$dest" init -q -b runner-logs; git -C "$dest" remote add origin "$url"; }
+          mkdir -p "$dest/runs/$GITHUB_RUN_ID"; cp "$RUNNER_TEMP/ci.log" "$dest/runs/$GITHUB_RUN_ID/linux-ci.log" 2>/dev/null || true
+          git -C "$dest" add -A
+          git -C "$dest" -c user.name=tessaflow-runner -c user.email=runner@users.noreply.github.com commit -q -m "runner linux log $GITHUB_RUN_ID" || exit 0
+          for k in 1 2 3 4; do git -C "$dest" push -q origin runner-logs 2>/dev/null && break; git -C "$dest" pull -q --rebase origin runner-logs 2>/dev/null; sleep $((5*k)); done
+          exit 0
