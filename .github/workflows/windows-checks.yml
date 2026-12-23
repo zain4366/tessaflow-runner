@@ -35,6 +35,13 @@ jobs:
       run:
         working-directory: src
     steps:
+      - name: The token secret is set
+        working-directory: .
+        shell: pwsh
+        env:
+          TOKEN: ${{ secrets.TESSAFLOW_SOURCE_TOKEN }}
+        run: |
+          if (-not $env:TOKEN) { Write-Host "::error::The repository secret TESSAFLOW_SOURCE_TOKEN is missing or empty (Settings, Secrets and variables, Actions, Repository secrets)."; exit 1 }
       - uses: actions/checkout@v4
         with:
           repository: zain4366/CFD-SU2-Solver
@@ -101,7 +108,7 @@ jobs:
           Write-Host "Full log and results: private branch runner-logs of CFD-SU2-Solver, folder runs/$env:GITHUB_RUN_ID"
           exit $code
       - name: Full log and results to the private repo (branch runner-logs)
-        if: always()
+        if: always() && hashFiles('src/tools/**') != ''
         shell: pwsh
         env:
           TOKEN: ${{ secrets.TESSAFLOW_SOURCE_TOKEN }}
@@ -141,6 +148,12 @@ jobs:
       run:
         working-directory: src
     steps:
+      - name: The token secret is set
+        working-directory: .
+        env:
+          TOKEN: ${{ secrets.TESSAFLOW_SOURCE_TOKEN }}
+        run: |
+          if [ -z "$TOKEN" ]; then echo "::error::The repository secret TESSAFLOW_SOURCE_TOKEN is missing or empty (Settings, Secrets and variables, Actions, Repository secrets)."; exit 1; fi
       - uses: actions/checkout@v4
         with:
           repository: zain4366/CFD-SU2-Solver
@@ -175,7 +188,7 @@ jobs:
           echo "Full log: private branch runner-logs of CFD-SU2-Solver, folder runs/$GITHUB_RUN_ID"
           exit $fail
       - name: Full log to the private repo (branch runner-logs)
-        if: always()
+        if: always() && hashFiles('src/tools/**') != ''
         env:
           TOKEN: ${{ secrets.TESSAFLOW_SOURCE_TOKEN }}
         run: |
