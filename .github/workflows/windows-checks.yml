@@ -26,7 +26,7 @@ on:
         default: ""
 permissions:
   contents: read
-run-name: "checks of ${{ inputs.ref }}${{ inputs.regression && '' || ' (no regression)' }}${{ inputs.only != '' && format(' (only {0})', inputs.only) || '' }}"
+run-name: "checks of ${{ inputs.ref }}${{ (!inputs.regression && ' (no regression)') || '' }}${{ inputs.only != '' && format(' (only {0})', inputs.only) || '' }}"
 jobs:
   windows:
     runs-on: windows-latest
